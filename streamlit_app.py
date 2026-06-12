@@ -9,7 +9,7 @@ import json
 # CONFIG
 # -----------------------------
 st.set_page_config(page_title="Agentic AI SaaS", layout="wide")
-st.title("🧠 Agentic AI Resume Analyser SaaS")
+st.title("🧠 Agentic AI SaaS (Gemini 2.5 / 3.x Ready)")
 
 API_KEY = st.secrets["GEMINI_API_KEY"]
 
