@@ -1,151 +1,258 @@
 import streamlit as st
-import pandas as pd
-import math
-from pathlib import Path
+import requests
+import sqlite3
+from datetime import datetime
+from PyPDF2 import PdfReader
+import json
 
-# Set the title and favicon that appear in the Browser's tab bar.
-st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
-)
+# -----------------------------
+# CONFIG
+# -----------------------------
+st.set_page_config(page_title="Agentic AI SaaS", layout="wide")
+st.title("🧠 Agentic AI Resume Analyser SaaS")
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
+API_KEY = st.secrets["GEMINI_API_KEY"]
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
-
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
+# -----------------------------
+# UNIVERSAL GEMINI CALLER
+# -----------------------------
+def call_ai(prompt, model="models/gemini-2.5-flash"):
+    """
+    Universal Gemini REST caller.
+    Uses v1 API and any valid model from ListModels.
+    Falls back safely if a model is unavailable.
     """
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
+    payload = {
+        "contents": [
+            {"parts": [{"text": prompt}]}
+        ]
+    }
 
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
+    # 1️⃣ Primary call (v1, chosen model)
+    url = f"https://generativelanguage.googleapis.com/v1/{model}:generateContent?key={API_KEY}"
+    res = requests.post(url, json=payload)
+    data = res.json()
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
-    )
+    # 2️⃣ If model not found or other error → fallback to gemini-2.5-flash
+    if "error" in data:
+        fallback = "models/gemini-2.5-flash"
+        url_fb = f"https://generativelanguage.googleapis.com/v1/{fallback}:generateContent?key={API_KEY}"
+        res = requests.post(url_fb, json=payload)
+        data = res.json()
 
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception:
+        return json.dumps(data, indent=2)
 
-    return gdp_df
 
-gdp_df = get_gdp_data()
+# -----------------------------
+# DATABASE
+# -----------------------------
+conn = sqlite3.connect("agent_saas.db", check_same_thread=False)
+c = conn.cursor()
 
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
+c.execute("""
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    resume TEXT,
+    job TEXT,
+    output TEXT,
+    created_at TEXT
 )
+""")
+conn.commit()
 
-''
-''
+# -----------------------------
+# PDF LOADER
+# -----------------------------
+def extract_pdf(file):
+    reader = PdfReader(file)
+    return "\n".join([p.extract_text() or "" for p in reader.pages])
 
+# -----------------------------
+# 🧠 AGENT 1: EXTRACTOR
+# -----------------------------
+def agent_extractor(resume):
+    return call_ai(f"""
+You are Agent 1: Resume Extractor.
 
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
+Convert resume into structured JSON:
+{{
+  "summary": "",
+  "skills": [],
+  "experience": [],
+  "education": []
+}}
 
-st.header(f'GDP in {to_year}', divider='gray')
+Resume:
+{resume}
+""", model="models/gemini-2.5-flash")
 
-''
+# -----------------------------
+# 🧠 AGENT 2: ANALYST
+# -----------------------------
+def agent_analyst(structured):
+    return call_ai(f"""
+You are Agent 2: Resume Analyst.
 
-cols = st.columns(4)
+Return JSON:
+{{
+  "strengths": [],
+  "weaknesses": [],
+  "ats_score": 0,
+  "impact_score": 0
+}}
 
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
+Resume:
+{structured}
+""", model="models/gemini-2.5-pro")
 
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
+# -----------------------------
+# 🧠 AGENT 3: JOB MATCHER
+# -----------------------------
+def agent_matcher(structured, job):
+    return call_ai(f"""
+You are Agent 3: Job Matching Agent.
 
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
-        else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
+Return JSON:
+{{
+  "match_score": 0,
+  "matched_skills": [],
+  "missing_skills": [],
+  "recommendations": []
+}}
 
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
-        )
+Resume:
+{structured}
+
+Job:
+{job}
+""", model="models/gemini-2.5-flash")
+
+# -----------------------------
+# 🧠 AGENT 4: CAREER STRATEGIST
+# -----------------------------
+def agent_strategy(structured, analysis, match):
+    return call_ai(f"""
+You are Agent 4: Career Strategy Agent.
+
+Return JSON:
+{{
+  "career_plan": "",
+  "improvement_steps": [],
+  "role_suggestions": []
+}}
+
+Resume:
+{structured}
+
+Analysis:
+{analysis}
+
+Match:
+{match}
+""", model="models/gemini-2.5-pro")
+
+# -----------------------------
+# UI INPUT
+# -----------------------------
+col1, col2 = st.columns(2)
+
+with col1:
+    file = st.file_uploader("Upload Resume PDF")
+
+with col2:
+    job_desc = st.text_area("Job Description (optional)", height=200)
+
+resume_text = ""
+
+if file:
+    resume_text = extract_pdf(file)
+    st.success("Resume loaded")
+
+# -----------------------------
+# RUN PIPELINE
+# -----------------------------
+if st.button("🚀 Run Agentic Analysis"):
+
+    if not resume_text:
+        st.error("Upload resume first")
+        st.stop()
+
+    with st.spinner("Agents are working..."):
+
+        extracted = agent_extractor(resume_text)
+        analysis = agent_analyst(extracted)
+        match = agent_matcher(extracted, job_desc) if job_desc else "{}"
+        strategy = agent_strategy(extracted, analysis, match)
+
+        result = {
+            "extracted": extracted,
+            "analysis": analysis,
+            "match": match,
+            "strategy": strategy
+        }
+
+        st.session_state["result"] = result
+
+        # SAVE
+        c.execute("""
+            INSERT INTO history (resume, job, output, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (
+            resume_text[:2000],
+            job_desc,
+            json.dumps(result),
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ))
+        conn.commit()
+
+# -----------------------------
+# DISPLAY RESULTS
+# -----------------------------
+if "result" in st.session_state:
+
+    r = st.session_state["result"]
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Extractor", "Analysis", "Match", "Strategy"
+    ])
+
+    with tab1:
+        st.code(r["extracted"], language="json")
+
+    with tab2:
+        st.code(r["analysis"], language="json")
+
+    with tab3:
+        st.code(r["match"], language="json")
+
+    with tab4:
+        st.code(r["strategy"], language="json")
+
+# -----------------------------
+# HISTORY
+# -----------------------------
+st.markdown("---")
+st.subheader("📚 History")
+
+rows = c.execute("SELECT * FROM history ORDER BY id DESC").fetchall()
+
+for row in rows:
+    st.write("🕒", row[3])
+
+    with st.expander("View Output"):
+        st.code(row[2])
+
+    if st.button(f"Delete {row[0]}"):
+        c.execute("DELETE FROM history WHERE id=?", (row[0],))
+        conn.commit()
+        st.rerun()
+
+    st.download_button(
+        "Download Report",
+        row[2],
+        file_name=f"agent_report_{row[0]}.txt"
+    )
